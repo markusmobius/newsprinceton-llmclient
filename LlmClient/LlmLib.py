@@ -259,10 +259,14 @@ class LlmClient:
                     fields[field_name] = data[field_name]
         return cls(**fields)
 
-    async def SendSurely(self, message : SimpleMessage, expect_llmoutput: bool):
+    async def SendSurely(self, message : SimpleMessage, expect_llmoutput: bool, timeout: float = 300, max_sends: int = None):
+        # timeout: seconds to wait for one reply before reconnecting.
+        # max_sends: how many times the request is sent. None keeps sending until a reply arrives; with a number, the
+        # failure of the last send is raised to the caller (after the reconnect, so no late reply is left on the stream).
+        sends = 0
         while True:
             try:
-                response = await asyncio.wait_for(self.client.send_receive(message), timeout=300)
+                response = await asyncio.wait_for(self.client.send_receive(message), timeout=timeout)
                 reader=ChunkReader(response.payload)
                 if expect_llmoutput:
                     data_dict = json.loads(reader.read_str())
@@ -276,13 +280,18 @@ class LlmClient:
                 else:
                     return None
             except Exception as e:
-                print(f"Error while trying to send task to server - retrying...")
+                sends += 1
                 # make a new connection
                 # The connect() method now handles closing the old broken client
                 await self.connect()
+                if max_sends is not None and sends >= max_sends:
+                    raise
+                print(f"Error while trying to send task to server - retrying...")
                 await asyncio.sleep(5)
 
-    async def Ask(self, chat : Chat, tags : list[str], cache_only : bool = False, retries: int = -1):
+    async def Ask(self, chat : Chat, tags : list[str], cache_only : bool = False, retries: int = -1,
+                  timeout: float = 300, max_sends: int = None):
+        # timeout and max_sends: see SendSurely. The defaults wait 300 s for a reply and send again until one arrives.
         #check local cache
         chatJSON=json.dumps(chat.to_dict(), indent=4)
         hex_hash = hashlib.sha256(chatJSON.encode('utf-8')).hexdigest()
@@ -299,7 +308,7 @@ class LlmClient:
         else:
             writer.write_int(0)
         writer.write_int(retries)
-        output=await self.SendSurely(SimpleMessage(mtype="ask", payload=writer.close()),True)
+        output=await self.SendSurely(SimpleMessage(mtype="ask", payload=writer.close()),True, timeout, max_sends)
         if output.error is None:
             with open(cachePath, 'w', encoding='utf-8') as f:
                 json.dump(asdict(output), f, indent=4)
